@@ -58,7 +58,8 @@ class SuffixDecodingCache:
     
     def __init__(self,
                  max_tree_depth: int = 64,
-                 max_cached_requests: int = -1):
+                 max_cached_requests: int = -1,
+                 per_prompt_cache_threshold: int = 5):
         """
         Initialize the SuffixDecodingCache.
 
@@ -75,10 +76,12 @@ class SuffixDecodingCache:
         self._max_cached_requests = max_cached_requests
 
         # Global suffix tree caches previous responses in a single tree.
-        self._global_tree = SuffixTree(max_tree_depth)
+        # self._global_tree = SuffixTree(max_tree_depth)
 
         # Local suffix trees cache prompts for each active request separately.
         self._local_trees = {}
+        self._prompt_global_tree = {}
+        self._prompt_response_dict = {}
 
         # Maps between Python request ID and int32_t sequence ID. Tracks all
         # request IDs that are in the global tree.
@@ -134,8 +137,14 @@ class SuffixDecodingCache:
             ValueError: If a request with the same `req_id` is already active
                 or cached.
         """
+        prompt_id, response_id = req_id.split("/")
         if req_id in self._local_trees:
             raise ValueError(f"Request '{req_id}' is already active")
+        if prompt_id not in self._prompt_response_dict:
+            self._prompt_response_dict[prompt_id] = {"prompt": prompt_token_ids, "responses": {}}
+            self._prompt_global_tree[prompt_id] = SuffixTree(self._max_tree_depth)
+            self._prompt_global_tree[prompt_id].extend(0, prompt_token_ids)
+
         self._local_trees[req_id] = SuffixTree(self._max_tree_depth)
         self._local_trees[req_id].extend(0, prompt_token_ids)
         if self._max_cached_requests != 0:
@@ -159,8 +168,11 @@ class SuffixDecodingCache:
         Raises:
             ValueError: If the request with the given `req_id` is not active.
         """
+        prompt_id, response_id = req_id.split("/")
         if req_id not in self._local_trees:
             raise ValueError(f"Request '{req_id}' is not active")
+        response = self._prompt_response_dict[prompt_id]["responses"][response_id]
+        self._prompt_global_tree[prompt_id].extend(0, response)
         del self._local_trees[req_id]
 
     def add_active_response(
@@ -182,20 +194,20 @@ class SuffixDecodingCache:
         Raises:
             ValueError: If the request with the given `req_id` is not active.
         """
+        prompt_id, response_id = req_id.split("/")
         if req_id not in self._local_trees:
             raise ValueError(f"Request '{req_id}' is not active")
         if isinstance(token_ids, Sequence):
             self._local_trees[req_id].extend(0, token_ids)
         else:
             self._local_trees[req_id].append(0, token_ids)
-        # Also update the response if the request is in the global cache (it
-        # may be evicted from the global cache before the request is stopped).
-        if req_id in self._req_to_seq_id:
-            seq_id = self._req_to_seq_id[req_id]
-            if isinstance(token_ids, Sequence):
-                self._global_tree.extend(seq_id, token_ids)
-            else:
-                self._global_tree.append(seq_id, token_ids)
+
+        if response_id not in self._prompt_response_dict[prompt_id]["responses"]:
+            self._prompt_response_dict[prompt_id]["responses"][response_id] = []
+        if isinstance(token_ids, Sequence):
+            self._prompt_response_dict[prompt_id]["responses"][response_id].extend(token_ids)
+        else:
+            self._prompt_response_dict[prompt_id]["responses"][response_id].append(token_ids)
 
     def evict_cached_response(self, req_id: Hashable):
         """
@@ -213,7 +225,7 @@ class SuffixDecodingCache:
             raise ValueError(f"Request '{req_id}' is not cached")
         seq_id = self._req_to_seq_id.pop(req_id)
         self._seq_to_req_id.pop(seq_id)
-        self._global_tree.remove(seq_id)
+        # self._global_tree.remove(seq_id)
 
     def speculate(
         self,
@@ -250,11 +262,13 @@ class SuffixDecodingCache:
         Raises:
             ValueError: If the request with the given `req_id` is not active.
         """
+        prompt_id, response_id = req_id.split("/")
+
         if req_id not in self._local_trees:
             raise ValueError(f"Request '{req_id}' is not active")
 
         if max_spec_tokens is None:
-            max_spec_tokens = self.max_depth
+            max_spec_tokens = self._max_tree_depth
 
         if len(pattern) > self._max_tree_depth:
             pattern = pattern[-self._max_tree_depth :]
@@ -268,15 +282,16 @@ class SuffixDecodingCache:
             use_tree_spec)
         result = SuffixDecodingDraft.from_candidate(candidate)
 
-        candidate = self._global_tree.speculate(
-            pattern,
-            max_spec_tokens,
-            max_spec_factor,
-            max_spec_offset,
-            min_token_prob,
-            use_tree_spec)
-        if candidate.score > result.score:
-            result = SuffixDecodingDraft.from_candidate(candidate)
+        # if prompt_id in self._prompt_global_tree:
+        #     candidate = self._prompt_global_tree[prompt_id].speculate(
+        #         pattern,
+        #         max_spec_tokens,
+        #         max_spec_factor,
+        #         max_spec_offset,
+        #         min_token_prob,
+        #         use_tree_spec)
+        #     if candidate.score > 1.5 * result.score:
+        #         result = SuffixDecodingDraft.from_candidate(candidate)
 
         return result
 
@@ -296,7 +311,7 @@ class SuffixDecodingCache:
             # We evict the old cached request to free up the seq_id.
             del self._req_to_seq_id[self._seq_to_req_id[seq_id]]
             del self._seq_to_req_id[seq_id]
-            self._global_tree.remove(seq_id)
+            # self._global_tree.remove(seq_id)
         # Allocate the seq_id to the new req_id.
         self._req_to_seq_id[req_id] = seq_id
         self._seq_to_req_id[seq_id] = req_id

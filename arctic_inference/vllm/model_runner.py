@@ -42,6 +42,7 @@ from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.rejection_sampler import MAX_SPEC_LEN, RejectionSampler
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner, logger
+import hashlib
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -155,7 +156,8 @@ class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
             spec_cfg = self.speculative_config
             self._suffix_cache = SuffixDecodingCache(
                 max_tree_depth=spec_cfg.suffix_cache_max_depth,
-                max_cached_requests=spec_cfg.suffix_cache_max_requests)
+                max_cached_requests=spec_cfg.suffix_cache_max_requests,
+                per_prompt_cache_threshold=spec_cfg.suffix_cache_per_prompt_cache_threshold)
 
     def profile_run(self) -> None:
         self._orig_profile_run()
@@ -659,28 +661,35 @@ class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
     def _update_suffix_cache(self, sampled_token_ids: list[list[int]]) -> None:
         seen_req_ids = set()
         for i, sampled_ids in enumerate(sampled_token_ids):
-            req_id = self.input_batch.req_ids[i]
-            seen_req_ids.add(req_id)
+            # 'siqi: use prompt token if the request has a cached prompt'
+            req_id = self.input_batch.req_ids[i] # 与text一一对应
+            token_ids = self.input_batch.token_ids_cpu_tensor[i][:self.input_batch.num_prompt_tokens[i]].tolist()
+            text = "_".join(map(str, token_ids)) if token_ids else "None"
+            text = hashlib.md5(text.encode()).hexdigest()
+            new_req_id = f"{text}/{req_id}"
+            # 'end'
+
+            seen_req_ids.add(new_req_id)
 
             if not sampled_ids:
                 continue
 
             index = self.input_batch.req_id_to_index[req_id]
-            if req_id not in self._suffix_cache.active_requests:
-                if req_id in self._suffix_cache.cached_requests:
+            if new_req_id not in self._suffix_cache.active_requests:
+                if new_req_id in self._suffix_cache.cached_requests:
                     # Reset the suffix cache for this request.
-                    self._suffix_cache.evict_cached_response(req_id)
+                    self._suffix_cache.evict_cached_response(new_req_id)
                 num_prompt_tokens = self.input_batch.num_prompt_tokens[index]
                 prompt_token_ids = (
                     self.input_batch.token_ids_cpu[index, :num_prompt_tokens])
-                self._suffix_cache.start_request(req_id, prompt_token_ids)
+                self._suffix_cache.start_request(new_req_id, prompt_token_ids)
 
-            self._suffix_cache.add_active_response(req_id, sampled_ids)
+            self._suffix_cache.add_active_response(new_req_id, sampled_ids)
 
         # Stop requests that are not seen
-        for req_id in list(self._suffix_cache.active_requests):
-            if req_id not in seen_req_ids:
-                self._suffix_cache.stop_request(req_id)
+        for tmp_req_id in list(self._suffix_cache.active_requests):
+            if tmp_req_id not in seen_req_ids:
+                self._suffix_cache.stop_request(tmp_req_id)
 
     def propose_suffix_draft_token_ids(
         self,
@@ -697,7 +706,13 @@ class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
                 results.append(SuffixDecodingDraft())
                 continue
 
-            req_id = self.input_batch.req_ids[i]
+            # 'siqi: use prompt token if the request has a cached prompt'
+            req_id = self.input_batch.req_ids[i] # 与text一一对应
+            token_ids = self.input_batch.token_ids_cpu_tensor[i][:self.input_batch.num_prompt_tokens[i]].tolist()
+            text = "_".join(map(str, token_ids)) if token_ids else "None"
+            text = hashlib.md5(text.encode()).hexdigest()
+            new_req_id = f"{text}/{req_id}"
+            # 'end'
 
             # Add sampled_token_ids to token_ids_cpu.
             start_idx = self.input_batch.num_tokens_no_spec[i]
@@ -737,7 +752,7 @@ class GPUModelRunnerPatch(ArcticPatch[GPUModelRunner]):
             max_spec_offset = (config.suffix_max_spec_offset - len(spec_ids) *
                                (max_spec_factor + 1))
             result = self._suffix_cache.speculate(
-                req_id,
+                new_req_id,
                 pattern,
                 max_spec_tokens=max_spec_tokens,
                 max_spec_factor=max_spec_factor,
